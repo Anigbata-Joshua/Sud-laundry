@@ -1,6 +1,7 @@
 import { MoreHorizontal } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { formatNaira } from '../../utils/formatters'
+import { getPaymentStatusLabel } from '../../constants/orderStatusLabels'
 import Avatar from '../common/Avatar'
 import StatusBadge from '../tables/StatusBadge'
 
@@ -59,7 +60,7 @@ export default function OrderTable({ rows, showActions = false }) {
                 </div>
               </td>
               <td className="border-b border-gray-100 px-3 py-3">
-                <StatusBadge status={order.payment} />
+                <StatusBadge status={order.payment} label={getPaymentStatusLabel(order.payment)} />
               </td>
               <td className="border-b border-gray-100 px-3 py-3 font-bold text-gray-800">
                 {formatNaira(order.total)}

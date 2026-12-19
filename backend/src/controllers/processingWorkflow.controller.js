@@ -478,7 +478,10 @@ export const reviewQuality = asyncHandler(async (req, res) => {
       user_id: order.customer_id,
       order_id: order._id,
       type: "order_ready",
-      message: `Your order ${reference} has passed quality inspection and is ready for collection/delivery.`,
+      message:
+        order.payment_status === "paid"
+          ? `Your order ${reference} is ready for collection/delivery.`
+          : `Your order ${reference} is ready. Pay online or at the branch.`,
     });
 
     await workflow.populate(workflowPopulate);

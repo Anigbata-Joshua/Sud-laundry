@@ -1,20 +1,24 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import {
   ArrowLeft,
   Building2,
   CalendarDays,
   Check,
+  CreditCard,
+  Lock,
   Mail,
   MapPin,
   Phone,
+  Plus,
+  Send,
   UserRound,
   RotateCcw,
   RefreshCw,
   X,
 } from 'lucide-react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { forceCancelOrder, getOrder, updateOrder } from '../../api/orders.api'
-import { getOrderPayments } from '../../api/payments.api'
+import { createPayment, getOrderPayments, initializePayment } from '../../api/payments.api'
 import {
   getOrderProcessingWorkflows,
   reviewProcessingQuality,
@@ -29,14 +33,14 @@ import { formatNaira, formatOrderItem } from '../../utils/formatters'
 import { useAuth } from '../../hooks/useAuth'
 import { useDialog } from '../../hooks/useDialog'
 import CountdownTimer from '../../components/orders/CountdownTimer'
-import { getCustomerStatusLabel } from '../../constants/orderStatusLabels'
+import { getCustomerStatusLabel, getPaymentStatusLabel } from '../../constants/orderStatusLabels'
 
-// front_desk is who actually confirms intake in practice — this was
-// missing before, meaning a front_desk user could never see or use the
-// "Mark order received" action at all.
+// front_desk is who actually confirms intake and handles handover in practice.
 const CAN_RECEIVE_ROLES = ['admin', 'branch_manager', 'front_desk']
 const CAN_MANAGE_ROLES = ['admin', 'branch_manager']
 const CAN_QC_ROLES = ['admin', 'branch_manager', 'front_desk']
+const CAN_HANDOVER_ROLES = ['admin', 'branch_manager', 'front_desk']
+const CAN_RECORD_PAYMENT_ROLES = ['admin', 'branch_manager', 'front_desk']
 
 function formatTime(value, fallback) {
   return value ? new Date(value).toLocaleString('en-NG') : fallback
@@ -44,16 +48,36 @@ function formatTime(value, fallback) {
 
 export default function OrderDetailsPage() {
   const { id } = useParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
   const { user } = useAuth()
   const { prompt } = useDialog()
   const [order, setOrder] = useState(null)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [saving, setSaving] = useState(false)
   const [payments, setPayments] = useState([])
+  const [paymentBalance, setPaymentBalance] = useState({ netPaid: 0, refunded: 0 })
   const [workflows, setWorkflows] = useState([])
   const [reassignModalOpen, setReassignModalOpen] = useState(false)
   const [qcActionBusy, setQcActionBusy] = useState(false)
+  const [payBusy, setPayBusy] = useState(false)
+  const [recordModalOpen, setRecordModalOpen] = useState(false)
+  const [paymentForm, setPaymentForm] = useState({
+    paymentMethod: 'cash',
+    amount: '',
+    transaction_ref: '',
+  })
+  const [pendingPaystackRef, setPendingPaystackRef] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem(`swirl_pending_paystack_${id}`)
+      const parsed = saved ? JSON.parse(saved) : null
+      return parsed?.transaction_ref || ''
+    } catch {
+      return ''
+    }
+  })
+  const verifiedRefsRef = useRef(new Set())
 
   // Intake-correction form state — only relevant while status is 'placed'.
   const [intakeMode, setIntakeMode] = useState(false)
@@ -69,24 +93,95 @@ export default function OrderDetailsPage() {
       .catch(() => {})
   }, [id])
 
+  const loadOrderAndPayments = useCallback(async () => {
+    if (!id) return
+    const [orderRes, paymentRes] = await Promise.allSettled([getOrder(id), getOrderPayments(id)])
+    if (orderRes.status === 'fulfilled') {
+      setOrder(orderRes.value.data.data)
+    } else {
+      setError(orderRes.reason?.response?.data?.message ?? 'Unable to load order.')
+    }
+    if (paymentRes.status === 'fulfilled') {
+      const data = paymentRes.value.data.data
+      setPayments(data?.payments ?? data?.items ?? [])
+      setPaymentBalance(data?.balance ?? { netPaid: 0, refunded: 0 })
+    }
+  }, [id])
+
   useEffect(() => {
     let active = true
-    getOrder(id).then((response) => {
-      if (active) setOrder(response.data.data)
+    Promise.allSettled([getOrder(id), getOrderPayments(id)]).then(([orderRes, paymentRes]) => {
+      if (!active) return
+      if (orderRes.status === 'fulfilled') {
+        setOrder(orderRes.value.data.data)
+      } else {
+        setError(orderRes.reason?.response?.data?.message ?? 'Unable to load order.')
+      }
+      if (paymentRes.status === 'fulfilled') {
+        const data = paymentRes.value.data.data
+        setPayments(data?.payments ?? data?.items ?? [])
+        setPaymentBalance(data?.balance ?? { netPaid: 0, refunded: 0 })
+      }
     })
-    getOrderPayments(id)
-      .then((response) => {
-        if (active) setPayments(response.data.data?.payments ?? response.data.data?.items ?? [])
-      })
-      .catch(() => {})
-      .catch((requestError) => {
-        if (active) setError(requestError.response?.data?.message ?? 'Unable to load order.')
-      })
     loadWorkflows()
     return () => {
       active = false
     }
   }, [id, loadWorkflows])
+
+  const verifyPaystackReference = useCallback(
+    async (transactionRef, amountToVerify) => {
+      if (!transactionRef || verifiedRefsRef.current.has(transactionRef)) return
+      verifiedRefsRef.current.add(transactionRef)
+      setPayBusy(true)
+      setError('')
+      setNotice('')
+      try {
+        await createPayment({
+          orderId: id,
+          paymentMethod: 'card',
+          transaction_ref: transactionRef,
+          amount: amountToVerify,
+        })
+        sessionStorage.removeItem(`swirl_pending_paystack_${id}`)
+        setPendingPaystackRef('')
+        await loadOrderAndPayments()
+        setNotice('Payment verified and recorded successfully.')
+      } catch (requestError) {
+        verifiedRefsRef.current.delete(transactionRef)
+        setError(requestError.response?.data?.message ?? 'Unable to verify Paystack payment.')
+      } finally {
+        setPayBusy(false)
+      }
+    },
+    [id, loadOrderAndPayments],
+  )
+
+  useEffect(() => {
+    const callbackRef = searchParams.get('reference') || searchParams.get('trxref')
+    if (!callbackRef || !order || user?.role !== 'customer' || order.payment_status === 'paid') {
+      return
+    }
+    const orderTotalDue =
+      Number(order.amount_due) > 0
+        ? Number(order.amount_due)
+        : Number(order.total_price || 0) + Number(order.express_surcharge || 0)
+    let cancelled = false
+    Promise.resolve()
+      .then(() => {
+        if (!cancelled) return verifyPaystackReference(callbackRef, orderTotalDue)
+      })
+      .finally(() => {
+        if (cancelled) return
+        const next = new URLSearchParams(searchParams)
+        next.delete('reference')
+        next.delete('trxref')
+        setSearchParams(next, { replace: true })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [searchParams, order, user?.role, setSearchParams, verifyPaystackReference])
 
   async function changeStatus(status) {
     const previousStatus = order.status
@@ -262,6 +357,83 @@ export default function OrderDetailsPage() {
   const canReceive = CAN_RECEIVE_ROLES.includes(user.role)
   const canManage = CAN_MANAGE_ROLES.includes(user.role)
   const canQc = CAN_QC_ROLES.includes(user.role)
+  const canHandover = CAN_HANDOVER_ROLES.includes(user.role)
+  const canRecordPayment = CAN_RECORD_PAYMENT_ROLES.includes(user.role)
+
+  const totalDue =
+    Number(order.amount_due) > 0
+      ? Number(order.amount_due)
+      : Number(order.total_price || 0) + Number(order.express_surcharge || 0)
+  const netPaid = Number(paymentBalance?.netPaid || 0)
+  const remainingBalance =
+    order.payment_status === 'paid' ? 0 : Math.max(0, Math.round((totalDue - netPaid) * 100) / 100)
+  const isPaid = order.payment_status === 'paid'
+  const handoverBlockedReason = isPaid
+    ? ''
+    : `Payment of ${formatNaira(remainingBalance || totalDue)} is outstanding. Full payment is required before sending out or delivering.`
+
+  async function handleCustomerPayNow() {
+    if (!user?.email) {
+      setError('Customer email is required to initialize payment.')
+      return
+    }
+    setPayBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const response = await initializePayment({ orderId: order._id, email: user.email })
+      const { authorization_url: authorizationUrl, transaction_ref: transactionRef } =
+        response.data?.data ?? {}
+      if (!authorizationUrl) {
+        throw new Error('Payment link was not returned.')
+      }
+      sessionStorage.setItem(
+        `swirl_pending_paystack_${order._id}`,
+        JSON.stringify({ transaction_ref: transactionRef, amount: totalDue }),
+      )
+      setPendingPaystackRef(transactionRef)
+      window.location.assign(authorizationUrl)
+    } catch (requestError) {
+      setError(
+        requestError.response?.data?.message ?? requestError.message ?? 'Unable to start payment.',
+      )
+      setPayBusy(false)
+    }
+  }
+
+  function openRecordPaymentModal() {
+    setPaymentForm({
+      paymentMethod: 'cash',
+      amount: String(remainingBalance > 0 ? remainingBalance : totalDue),
+      transaction_ref: '',
+    })
+    setRecordModalOpen(true)
+  }
+
+  async function handleRecordPaymentSubmit(event) {
+    event.preventDefault()
+    setSaving(true)
+    setError('')
+    setNotice('')
+    try {
+      const payload = {
+        orderId: order._id,
+        paymentMethod: paymentForm.paymentMethod,
+        amount: Number(paymentForm.amount),
+      }
+      if (paymentForm.transaction_ref.trim()) {
+        payload.transaction_ref = paymentForm.transaction_ref.trim()
+      }
+      await createPayment(payload)
+      setRecordModalOpen(false)
+      await loadOrderAndPayments()
+      setNotice('Payment recorded successfully.')
+    } catch (requestError) {
+      setError(requestError.response?.data?.message ?? 'Unable to record payment.')
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const activeWorkflow = workflows.find((w) => w.status === 'active') || workflows[0]
   const activeStep =
@@ -298,6 +470,18 @@ export default function OrderDetailsPage() {
             type="button"
             onClick={() => setError('')}
             className="p-1 text-red-500 hover:text-red-700"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
+      )}
+      {notice && (
+        <div className="mb-3 flex items-center justify-between rounded-lg bg-emerald-50 p-3 text-xs text-emerald-700">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice('')}
+            className="p-1 text-emerald-500 hover:text-emerald-700"
           >
             <X className="size-3.5" />
           </button>
@@ -342,11 +526,51 @@ export default function OrderDetailsPage() {
                 label={user.role === 'customer' ? getCustomerStatusLabel(order.status) : undefined}
               />
               {order.is_stalled && <StatusBadge status="stalled" label="Stalled" />}
-              <StatusBadge status={order.payment_status} />
-              <strong className="ml-auto text-xl">
-                {formatNaira(order.amount_due ?? order.total_price)}
-              </strong>
+              <StatusBadge
+                status={order.payment_status}
+                label={getPaymentStatusLabel(order.payment_status)}
+              />
+              <strong className="ml-auto text-xl">{formatNaira(totalDue)}</strong>
             </div>
+
+            {user.role !== 'customer' && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-slate-50/70 px-4 py-3 text-xs">
+                <div className="flex flex-wrap items-center gap-4">
+                  <div>
+                    <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Payment status
+                    </span>
+                    <span className="font-bold text-ink">
+                      {getPaymentStatusLabel(order.payment_status)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Paid
+                    </span>
+                    <span className="font-bold text-emerald-700">{formatNaira(netPaid)}</span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Balance due
+                    </span>
+                    <span
+                      className={`font-extrabold ${remainingBalance > 0 ? 'text-rose-600' : 'text-emerald-700'}`}
+                    >
+                      {formatNaira(remainingBalance)}
+                    </span>
+                  </div>
+                </div>
+                {canRecordPayment &&
+                  !['paid', 'refunded'].includes(order.payment_status) &&
+                  order.status !== 'cancelled' && (
+                    <Button primary disabled={saving} onClick={openRecordPaymentModal}>
+                      <Plus className="size-3.5" /> Record payment
+                    </Button>
+                  )}
+              </div>
+            )}
+
             <CountdownTimer
               deliveryTime={order.delivery_time}
               processingStartedAt={order.processing_started_at}
@@ -356,6 +580,46 @@ export default function OrderDetailsPage() {
               }
               status={order.status}
             />
+
+            {user.role === 'customer' &&
+              order.status === 'ready' &&
+              !['paid', 'refunded'].includes(order.payment_status) && (
+                <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800">
+                        Order Ready · Payment Required
+                      </span>
+                      <h3 className="mt-0.5 text-sm font-extrabold text-ink">
+                        Amount due: {formatNaira(remainingBalance || totalDue)}
+                      </h3>
+                      <p className="mt-0.5 text-[11px] text-emerald-900/80">
+                        Your garments are ready. Pay online with Paystack or pay at the branch
+                        before pickup or delivery.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {pendingPaystackRef && (
+                        <Button
+                          disabled={payBusy}
+                          onClick={() => verifyPaystackReference(pendingPaystackRef, totalDue)}
+                        >
+                          {payBusy ? 'Verifying…' : 'Verify payment'}
+                        </Button>
+                      )}
+                      <Button
+                        primary
+                        disabled={payBusy}
+                        className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                        onClick={handleCustomerPayNow}
+                      >
+                        <CreditCard className="size-4" />
+                        {payBusy ? 'Starting Paystack…' : 'Pay now'}
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
             {/* Quality Check Review Card */}
             {order.status === 'quality_check' && (
@@ -518,18 +782,37 @@ export default function OrderDetailsPage() {
               </div>
             )}
 
-            {canManage && order.status === 'ready' && (
-              <Button
-                primary
-                className="mt-4"
-                disabled={saving}
-                onClick={() => changeStatus('delivered')}
-              >
-                Mark order delivered
-              </Button>
+            {canHandover && ['ready', 'sent_out'].includes(order.status) && (
+              <div className="mt-4 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {order.status === 'ready' && (
+                    <Button
+                      disabled={saving || !isPaid}
+                      title={!isPaid ? handoverBlockedReason : undefined}
+                      onClick={() => changeStatus('sent_out')}
+                    >
+                      <Send className="size-3.5" /> Send out
+                    </Button>
+                  )}
+                  <Button
+                    primary
+                    disabled={saving || !isPaid}
+                    title={!isPaid ? handoverBlockedReason : undefined}
+                    onClick={() => changeStatus('delivered')}
+                  >
+                    <Check className="size-3.5" /> Mark order delivered
+                  </Button>
+                </div>
+                {!isPaid && (
+                  <p className="flex items-center gap-1.5 text-[11px] font-semibold text-rose-700">
+                    <Lock className="size-3.5 shrink-0" />
+                    <span>{handoverBlockedReason}</span>
+                  </p>
+                )}
+              </div>
             )}
             {canManage && !['delivered', 'cancelled'].includes(order.status) && (
-              <Button className="mt-4 ml-2" disabled={saving} onClick={cancelOrder}>
+              <Button className="mt-4" disabled={saving} onClick={cancelOrder}>
                 Force cancel
               </Button>
             )}
@@ -719,6 +1002,85 @@ export default function OrderDetailsPage() {
           }}
         />
       )}
+      {recordModalOpen && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4">
+          <Panel className="w-full max-w-md p-6">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-base font-extrabold text-ink">Record payment</h2>
+              <button
+                type="button"
+                onClick={() => setRecordModalOpen(false)}
+                className="p-1 text-slate-500 hover:text-ink"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <form className="grid gap-4" onSubmit={handleRecordPaymentSubmit}>
+              <label className="grid gap-1.5 text-xs font-bold text-ink">
+                Payment method
+                <select
+                  value={paymentForm.paymentMethod}
+                  onChange={(event) =>
+                    setPaymentForm((current) => ({
+                      ...current,
+                      paymentMethod: event.target.value,
+                    }))
+                  }
+                  className="w-full rounded-xl border border-line bg-white p-2.5 text-xs font-normal"
+                >
+                  <option value="cash">Cash</option>
+                  <option value="transfer">Transfer</option>
+                  <option value="card">Card</option>
+                </select>
+              </label>
+              <label className="grid gap-1.5 text-xs font-bold text-ink">
+                Amount (₦)
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  required
+                  value={paymentForm.amount}
+                  onChange={(event) =>
+                    setPaymentForm((current) => ({ ...current, amount: event.target.value }))
+                  }
+                  className="w-full rounded-xl border border-line p-2.5 text-xs font-normal"
+                />
+              </label>
+              <label className="grid gap-1.5 text-xs font-bold text-ink">
+                {paymentForm.paymentMethod === 'cash'
+                  ? 'Reference (optional)'
+                  : 'Paystack transaction reference'}
+                <input
+                  type="text"
+                  required={paymentForm.paymentMethod !== 'cash'}
+                  placeholder={
+                    paymentForm.paymentMethod === 'cash'
+                      ? 'Optional receipt note'
+                      : 'Enter transaction reference'
+                  }
+                  value={paymentForm.transaction_ref}
+                  onChange={(event) =>
+                    setPaymentForm((current) => ({
+                      ...current,
+                      transaction_ref: event.target.value,
+                    }))
+                  }
+                  className="w-full rounded-xl border border-line p-2.5 text-xs font-normal"
+                />
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <Button type="button" disabled={saving} onClick={() => setRecordModalOpen(false)}>
+                  Cancel
+                </Button>
+                <Button primary type="submit" disabled={saving}>
+                  {saving ? 'Recording…' : 'Record payment'}
+                </Button>
+              </div>
+            </form>
+          </Panel>
+        </div>
+      )}
     </>
   )
 }
@@ -743,6 +1105,7 @@ function CustomerOrderTracker({ status }) {
     quality_check: 3,
     ready: 3,
     ready_for_delivery: 3,
+    sent_out: 3,
     out_for_delivery: 3,
     delivered: 4,
     completed: 4,

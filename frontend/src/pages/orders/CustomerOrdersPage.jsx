@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowRight, Building2, Calendar, Clock, Package, Plus } from 'lucide-react'
+import { ArrowRight, Building2, Calendar, Clock, CreditCard, Package, Plus } from 'lucide-react'
 import { getMyOrders } from '../../api/orders.api'
+import { initializePayment } from '../../api/payments.api'
+import { useAuth } from '../../hooks/useAuth'
 import StatusBadge from '../../components/tables/StatusBadge'
 import { formatNaira, formatOrderItem } from '../../utils/formatters'
-import { getCustomerStatusLabel } from '../../constants/orderStatusLabels'
+import { getCustomerStatusLabel, getPaymentStatusLabel } from '../../constants/orderStatusLabels'
 
 const COMPLETED_STATUSES = ['delivered', 'completed', 'cancelled']
 
@@ -21,9 +23,11 @@ function formatDateTime(dateString) {
 }
 
 export default function CustomerOrdersPage() {
+  const { user } = useAuth()
   const [orders, setOrders] = useState([])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
+  const [payingOrderId, setPayingOrderId] = useState('')
   const [activeTab, setActiveTab] = useState('active')
 
   useEffect(() => {
@@ -54,6 +58,33 @@ export default function CustomerOrdersPage() {
   )
 
   const displayedOrders = activeTab === 'active' ? activeOrders : pastOrders
+
+  async function handlePayNow(order, totalAmount) {
+    if (!user?.email) {
+      setError('Customer email is required to initialize payment.')
+      return
+    }
+    setPayingOrderId(order._id)
+    setError('')
+    try {
+      const response = await initializePayment({ orderId: order._id, email: user.email })
+      const { authorization_url: authorizationUrl, transaction_ref: transactionRef } =
+        response.data?.data ?? {}
+      if (!authorizationUrl) {
+        throw new Error('Payment link was not returned.')
+      }
+      sessionStorage.setItem(
+        `swirl_pending_paystack_${order._id}`,
+        JSON.stringify({ transaction_ref: transactionRef, amount: totalAmount }),
+      )
+      window.location.assign(authorizationUrl)
+    } catch (requestError) {
+      setError(
+        requestError.response?.data?.message ?? requestError.message ?? 'Unable to start payment.',
+      )
+      setPayingOrderId('')
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -185,7 +216,16 @@ export default function CustomerOrdersPage() {
                     </span>
                   </div>
 
-                  <StatusBadge status={order.status} label={getCustomerStatusLabel(order.status)} />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusBadge
+                      status={order.payment_status}
+                      label={getPaymentStatusLabel(order.payment_status)}
+                    />
+                    <StatusBadge
+                      status={order.status}
+                      label={getCustomerStatusLabel(order.status)}
+                    />
+                  </div>
                 </div>
 
                 {/* Middle Row: Items & Schedule */}
@@ -217,14 +257,29 @@ export default function CustomerOrdersPage() {
                 <div className="flex flex-wrap items-center justify-between gap-4 border-t border-line/60 pt-4">
                   <div>
                     <span className="block text-[10px] uppercase font-bold text-slate-400">
-                      Total Amount
+                      {order.status === 'ready' &&
+                      !['paid', 'refunded'].includes(order.payment_status)
+                        ? 'Amount Due'
+                        : 'Total Amount'}
                     </span>
                     <span className="font-mono text-base font-extrabold text-brand">
                       {formatNaira(total)}
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {order.status === 'ready' &&
+                      !['paid', 'refunded'].includes(order.payment_status) && (
+                        <button
+                          type="button"
+                          disabled={payingOrderId === order._id}
+                          onClick={() => handlePayNow(order, total)}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-2xs hover:bg-emerald-700 active:scale-95 transition-all disabled:opacity-60 cursor-pointer"
+                        >
+                          <CreditCard className="size-3.5" />
+                          <span>{payingOrderId === order._id ? 'Redirecting…' : 'Pay now'}</span>
+                        </button>
+                      )}
                     <Link
                       to={`/orders/${order._id}`}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-xs font-bold text-white shadow-2xs hover:bg-brand-hover active:scale-95 transition-all"

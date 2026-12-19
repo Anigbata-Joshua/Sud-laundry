@@ -4,6 +4,7 @@ const tones = {
   received: 'bg-amber-50 text-amber-700',
   quality_check: 'bg-blue-50 text-blue-700',
   ready: 'bg-emerald-50 text-emerald-700',
+  sent_out: 'bg-sky-50 text-sky-700',
   paid: 'bg-emerald-50 text-emerald-700',
   healthy: 'bg-emerald-50 text-emerald-700',
   active: 'bg-emerald-50 text-emerald-700',
@@ -18,8 +19,9 @@ const tones = {
 }
 
 export default function StatusBadge({ children, status = children, label }) {
-  const key = status.toLowerCase()
-  const displayText = label ?? status.replaceAll('_', ' ')
+  const safeStatus = status ?? ''
+  const key = safeStatus.toLowerCase()
+  const displayText = label ?? safeStatus.replaceAll('_', ' ')
 
   return (
     <span
