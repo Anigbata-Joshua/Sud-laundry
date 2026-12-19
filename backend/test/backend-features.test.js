@@ -60,6 +60,7 @@ const readyOrder = () => ({
   customer_id: customerId,
   branch_id: branchId,
   status: "ready",
+  payment_status: "paid",
   received_at: new Date("2026-09-22T12:00:00Z"),
 });
 
@@ -132,7 +133,7 @@ test("sending a ready order starts exactly 48 hours and saves the notice in the 
 });
 
 test("customer can confirm own ready order and preserve payment fields", async () => {
-  pickupMocks({ ...readyOrder(), payment_status: "unpaid", amount_due: 100 });
+  pickupMocks({ ...readyOrder(), payment_status: "paid", amount_due: 100 });
   const result = await transitionPickup({
     orderId,
     actor: customer,
@@ -142,7 +143,7 @@ test("customer can confirm own ready order and preserve payment fields", async (
   assert.equal(result.status, "delivered");
   assert.equal(result.pickup_confirmation_source, "customer");
   assert.equal(result.pickup_confirmed_by, customerId);
-  assert.equal(result.payment_status, "unpaid");
+  assert.equal(result.payment_status, "paid");
   assert.equal(result.amount_due, 100);
   assert.equal(result.actual_turnaround_hours, 48);
 });

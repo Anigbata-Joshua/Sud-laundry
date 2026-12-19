@@ -1,12 +1,47 @@
 import mongoose from 'mongoose';
 import Order from '../models/order.model.js';
+import Payment from '../models/payment.model.js';
 import Notification from '../models/notification.model.js';
 import ApiError from '../utils/apiError.js';
 
 export const PICKUP_CONFIRMATION_DELAY_MS = 48 * 60 * 60 * 1000;
 
-// Persist the transition and customer notice together. The status predicate prevents
-// customer, staff, and scheduled confirmations from overwriting one another.
+async function computeOutstandingAmount(order, session) {
+    const totalDue = Number(order.amount_due) > 0
+        ? Number(order.amount_due)
+        : Number(order.total_price || 0) + Number(order.express_surcharge || 0);
+    let netPaid = 0;
+    if (order.payment_status === 'part_payment') {
+        const query = Payment.aggregate([
+            { $match: { orderId: order._id, status: 'completed' } },
+            {
+                $group: {
+                    _id: null,
+                    netPaid: {
+                        $sum: {
+                            $ifNull: [
+                                '$net_amount',
+                                {
+                                    $cond: [
+                                        { $eq: ['$transaction_type', 'refund'] },
+                                        { $multiply: ['$amount', -1] },
+                                        '$amount',
+                                    ],
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        ]);
+        const [totals] = typeof query?.session === 'function' ? await query.session(session) : await query;
+        netPaid = totals?.netPaid || 0;
+    }
+    return Math.max(0, Math.round((totalDue - netPaid) * 100) / 100);
+}
+
+// Persist the transition and customer notice together. The status and payment predicates
+// prevent concurrent confirmations or unpaid handovers from slipping through.
 export async function transitionPickup({ orderId, actor, action, now = new Date() }) {
     if (!mongoose.isObjectIdOrHexString(orderId)) throw new ApiError(400, 'Invalid order ID');
     const session = await mongoose.startSession();
@@ -55,8 +90,18 @@ export async function transitionPickup({ orderId, actor, action, now = new Date(
                     ? 'Your order has automatically been marked as picked up because 2 days have passed since it was sent out without your confirmation.'
                     : 'Your order has been marked as picked up. Thank you!';
             }
+            if (!automatic) {
+                filter.payment_status = 'paid';
+                if (order.payment_status !== 'paid') {
+                    if (actor?.role === 'customer') {
+                        throw new ApiError(409, 'Please complete payment for this order before confirming pickup');
+                    }
+                    const outstanding = await computeOutstandingAmount(order, session);
+                    throw new ApiError(409, `Payment of ₦${outstanding.toLocaleString('en-NG')} is outstanding`);
+                }
+            }
             result = await Order.findOneAndUpdate(filter, { $set: updates }, { new: true, runValidators: true, session });
-            if (!result) throw new ApiError(409, 'Order changed while confirming pickup; please retry');
+            if (!result) throw new ApiError(409, 'Order status or payment changed while updating pickup; please retry');
             await Notification.create([{
                 user_id: order.customer_id, order_id: order._id,
                 type: action === 'send' ? 'order_sent_out' : 'order_delivered',
